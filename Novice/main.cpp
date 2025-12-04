@@ -12,7 +12,12 @@
 #include <vector>
 #include <windows.h>
 
+#include <unordered_set>
+#define UUID_SYSTEM_GENERATOR
+#include "uuid.h"
+
 #include "nlohmann/json.hpp"
+
 
 #include <Novice.h>
 #ifdef USE_IMGUI
@@ -26,7 +31,7 @@
 #pragma comment(lib, "ixwebsocket.lib")
 
 using json = nlohmann::json;
-const char kWindowTitle[] = "DUMMY";
+const char kWindowTitle[] = "LE3C_13_トウ_カグン";
 
 // 設定
 namespace Config {
@@ -121,7 +126,7 @@ namespace MessageFactory {
 
 	// チャットメッセージ生成（Broadcast）
 	std::string MakeChatMessage(
-		const std::string& topic, const std::string& userName, const std::string& message) {
+		const std::string& topic, const std::string& userName, const std::string& message, const std::string& messageId) {
 		json jsonObject;
 		jsonObject["topic"] = topic;
 		jsonObject["event"] = "broadcast"; // 全員に配信するイベント
@@ -132,7 +137,7 @@ namespace MessageFactory {
 		jsonObject["payload"]["event"] = "chat_message"; // イベント名
 		jsonObject["payload"]["payload"]["user_name"] = userName;
 		jsonObject["payload"]["payload"]["message"] = message;
-
+		jsonObject["payload"]["payload"]["message_id"] = messageId;
 		return jsonObject.dump();
 	}
 } // namespace MessageFactory
@@ -233,20 +238,30 @@ struct ChatEntry {
 	std::string userName;
 	std::string message;
 	std::string timeStr;
+	std::string messageId;
 };
 
 class ChatManager {
 public:
-	void AddMessage(const std::string& userName, const std::string& message) {
+	void AddMessage(const std::string& userName, const std::string& message, const std::string& messageId) {
 		std::lock_guard<std::mutex> lock(mutex_);
+
+		if (seenMessageIds_.find(messageId) != seenMessageIds_.end()) {
+			return; // 重複なので何もしない
+		}
+
 		ChatEntry entry;
 		entry.userName = userName;
 		entry.message = message;
 		entry.timeStr = Utils::GetCurrentTimeLocal();
+		entry.messageId = messageId;
+
 		messages_.push_back(entry);
+		seenMessageIds_.insert(messageId);
 
 		// 履歴上限（例：50件）
 		if (messages_.size() > 50) {
+			seenMessageIds_.erase(messages_.front().messageId);
 			messages_.erase(messages_.begin());
 		}
 	}
@@ -254,6 +269,7 @@ public:
 	void Clear() {
 		std::lock_guard<std::mutex> lock(mutex_);
 		messages_.clear();
+		seenMessageIds_.clear();
 	}
 
 	std::vector<ChatEntry> GetMessages() const {
@@ -264,6 +280,7 @@ public:
 private:
 	mutable std::mutex mutex_;
 	std::vector<ChatEntry> messages_;
+	std::unordered_set<std::string> seenMessageIds_;
 };
 
 // Realtime 接続状態クラス
@@ -432,6 +449,7 @@ namespace PresenceParser {
 					if (data.contains("user_name") && data.contains("message")) {
 						outEntry.userName = data["user_name"].get<std::string>();
 						outEntry.message = data["message"].get<std::string>();
+						outEntry.messageId = data["message_id"].get<std::string>();
 						return true;
 					}
 				}
@@ -665,7 +683,7 @@ int32_t WINAPI WinMain(HINSTANCE, HINSTANCE, LPSTR, int32_t) {
 				}
 				ChatEntry chatEntry;
 				if (PresenceParser::ParseChatMessage(receivedText, chatEntry)) {
-					chatManager.AddMessage(chatEntry.userName, chatEntry.message);
+					chatManager.AddMessage(chatEntry.userName, chatEntry.message, chatEntry.messageId);
 				}
 			}
 			else if (messagePtr->type == ix::WebSocketMessageType::Error) {
@@ -727,6 +745,13 @@ int32_t WINAPI WinMain(HINSTANCE, HINSTANCE, LPSTR, int32_t) {
 			ImGui::BeginChild("ChatMessages", ImVec2(0, -40), true);
 			for (const auto& entry : messages) {
 				ImGui::TextWrapped("%s: %s", entry.userName.c_str(), entry.message.c_str());
+
+				// メッセージIDを別の行に表示（小さなフォントサイズで）
+				ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(0, 2));  // 行間を狭く
+				ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.5f, 0.5f, 0.5f, 0.8f));  // 薄い灰色
+				ImGui::TextWrapped("msgId: %s", entry.messageId.c_str());
+				ImGui::PopStyleColor();
+				ImGui::PopStyleVar();
 			}
 			ImGui::EndChild();
 			static char chatInputBuf[256] = "";
@@ -734,10 +759,14 @@ int32_t WINAPI WinMain(HINSTANCE, HINSTANCE, LPSTR, int32_t) {
 			if (ImGui::InputText("##ChatInput", chatInputBuf, IM_ARRAYSIZE(chatInputBuf), ImGuiInputTextFlags_EnterReturnsTrue)) {
 				
 				if (strlen(chatInputBuf) > 0 && webSocketPtr) {
-					std::string msgPayload = MessageFactory::MakeChatMessage(Config::kTopic, displayUserName, chatInputBuf);
+
+					auto uuid = uuids::uuid_system_generator{}();
+					auto messageId = uuids::to_string(uuid);
+
+					std::string msgPayload = MessageFactory::MakeChatMessage(Config::kTopic, displayUserName, chatInputBuf, messageId);
 					webSocketPtr->sendText(msgPayload);
 					
-					chatManager.AddMessage(displayUserName, chatInputBuf);
+					chatManager.AddMessage(displayUserName, chatInputBuf, messageId);
 					chatInputBuf[0] = '\0'; 
 				}
 			}
@@ -747,10 +776,14 @@ int32_t WINAPI WinMain(HINSTANCE, HINSTANCE, LPSTR, int32_t) {
 			if (ImGui::Button("Send")) {
 				
 				if (strlen(chatInputBuf) > 0 && webSocketPtr) {
-					std::string msgPayload = MessageFactory::MakeChatMessage(Config::kTopic, displayUserName, chatInputBuf);
+
+					auto uuid = uuids::uuid_system_generator{}();
+					auto messageId = uuids::to_string(uuid);
+
+					std::string msgPayload = MessageFactory::MakeChatMessage(Config::kTopic, displayUserName, chatInputBuf, messageId);
 					webSocketPtr->sendText(msgPayload);
 				
-					chatManager.AddMessage(displayUserName, chatInputBuf);
+					chatManager.AddMessage(displayUserName, chatInputBuf, messageId);
 					chatInputBuf[0] = '\0';
 				}
 			}
